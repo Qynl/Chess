@@ -4,6 +4,27 @@ export interface SeriesPoint {
   label: string;
   value: number;
   meta?: string;
+  tone?: string;
+}
+
+function smoothLine(points: { x: number; y: number }[]): string {
+  if (!points.length) return '';
+  if (points.length === 1) return `M0,${points[0].y.toFixed(2)} L100,${points[0].y.toFixed(2)}`;
+  let path = `M${points[0].x.toFixed(2)},${points[0].y.toFixed(2)}`;
+  for (let index = 1; index < points.length; index += 1) {
+    const previous = points[index - 1];
+    const current = points[index];
+    const before = points[index - 2] ?? previous;
+    const after = points[index + 1] ?? current;
+    const c1x = previous.x + (current.x - before.x) / 6;
+    const c1y = previous.y + (current.y - before.y) / 6;
+    const c2x = current.x - (after.x - previous.x) / 6;
+    const c2y = current.y - (after.y - previous.y) / 6;
+    path += ` C${c1x.toFixed(2)},${c1y.toFixed(2)} ${c2x.toFixed(2)},${c2y.toFixed(2)} ${current.x.toFixed(
+      2,
+    )},${current.y.toFixed(2)}`;
+  }
+  return path;
 }
 
 export function LineChart({
@@ -16,6 +37,8 @@ export function LineChart({
   ticks = 4,
   emptyLabel = 'No data yet',
   className = '',
+  zeroLine = false,
+  pointColor,
 }: {
   points: SeriesPoint[];
   height?: number;
@@ -26,8 +49,10 @@ export function LineChart({
   ticks?: number;
   emptyLabel?: string;
   className?: string;
+  zeroLine?: boolean;
+  pointColor?: (point: SeriesPoint, index: number) => string | undefined;
 }) {
-  const id = useId().replace(/[:]/g, '');
+  const id = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const geometry = useMemo(() => {
     if (!points.length) return null;
     const width = 100;
@@ -42,18 +67,18 @@ export function LineChart({
     const pad = (max - min) * yPadding;
     min -= pad;
     max += pad;
+    if (zeroLine) {
+      min = Math.min(min, 0);
+      max = Math.max(max, 0);
+    }
     const xFor = (index: number) => (points.length === 1 ? width / 2 : (index / (points.length - 1)) * width);
     const yFor = (value: number) => heightUnits - ((value - min) / (max - min)) * heightUnits;
-    const line =
-      points.length === 1
-        ? `0,${yFor(points[0].value).toFixed(2)} ${width},${yFor(points[0].value).toFixed(2)}`
-        : points.map((point, index) => `${xFor(index).toFixed(2)},${yFor(point.value).toFixed(2)}`).join(' ');
-    const areaPath = `M0,${heightUnits} L${points
-      .map((point, index) => `${xFor(index).toFixed(2)},${yFor(point.value).toFixed(2)}`)
-      .join(' L')} L${width},${heightUnits} Z`;
+    const xy = points.map((point, index) => ({ x: xFor(index), y: yFor(point.value) }));
+    const line = smoothLine(xy);
+    const areaPath = `${line} L${width},${heightUnits} L0,${heightUnits} Z`;
     const tickValues = Array.from({ length: ticks }, (_, index) => min + ((max - min) / (ticks - 1)) * index);
-    return { width, heightUnits, line, areaPath, tickValues, yFor, xFor, min, max };
-  }, [points, ticks, yPadding]);
+    return { width, heightUnits, line, areaPath, tickValues, yFor, xFor, min, max, zeroY: yFor(0) };
+  }, [points, ticks, yPadding, zeroLine]);
 
   if (!geometry) {
     return (
@@ -68,7 +93,7 @@ export function LineChart({
       <svg viewBox="0 0 100 52" preserveAspectRatio="none" style={{ height }} role="img" aria-label="line chart">
         <defs>
           <linearGradient id={`fill-${id}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity="0.22" />
+            <stop offset="0%" stopColor={color} stopOpacity="0.26" />
             <stop offset="100%" stopColor={color} stopOpacity="0" />
           </linearGradient>
         </defs>
@@ -84,30 +109,44 @@ export function LineChart({
             strokeDasharray="0.7 1.2"
           />
         ))}
+        {zeroLine && (
+          <line
+            x1="0"
+            x2="100"
+            y1={geometry.zeroY}
+            y2={geometry.zeroY}
+            stroke="var(--line)"
+            strokeWidth="0.32"
+            strokeDasharray="1.4 1.1"
+          />
+        )}
         {area && points.length > 1 && <path d={geometry.areaPath} fill={`url(#fill-${id})`} />}
-        <polyline
-          points={geometry.line}
+        <path
+          d={geometry.line}
           fill="none"
           stroke={color}
-          strokeWidth="0.55"
+          strokeWidth="0.65"
           strokeLinejoin="round"
           strokeLinecap="round"
           vectorEffect="non-scaling-stroke"
         />
-        {points.map((point, index) => (
-          <circle
-            key={index}
-            cx={geometry.xFor(index)}
-            cy={geometry.yFor(point.value)}
-            r="0.75"
-            fill="var(--panel)"
-            stroke={color}
-            strokeWidth="0.4"
-            vectorEffect="non-scaling-stroke"
-          >
-            <title>{`${point.label}: ${formatValue(point.value)}`}</title>
-          </circle>
-        ))}
+        {points.map((point, index) => {
+          const dot = pointColor?.(point, index);
+          return (
+            <circle
+              key={index}
+              cx={geometry.xFor(index)}
+              cy={geometry.yFor(point.value)}
+              r={dot ? '1.1' : '0.8'}
+              fill={dot ?? 'var(--panel)'}
+              stroke={dot ?? color}
+              strokeWidth="0.4"
+              vectorEffect="non-scaling-stroke"
+            >
+              <title>{`${point.label}: ${formatValue(point.value)}${point.meta ? ` · ${point.meta}` : ''}`}</title>
+            </circle>
+          );
+        })}
       </svg>
       <div className="chart-axis">
         <span>{formatValue(geometry.min)}</span>
@@ -137,12 +176,15 @@ export function Sparkline({
   const min = Math.min(...values);
   const max = Math.max(...values);
   const span = max - min || 1;
-  const path = values
-    .map((value, index) => `${(index / (values.length - 1)) * 100},${34 - ((value - min) / span) * 30}`)
-    .join(' ');
+  const xy = values.map((value, index) => ({
+    x: (index / (values.length - 1)) * 100,
+    y: 34 - ((value - min) / span) * 30,
+  }));
+  const path = smoothLine(xy);
   return (
     <svg className="sparkline" viewBox="0 0 100 36" preserveAspectRatio="none" style={{ height }} aria-hidden="true">
-      <polyline points={path} fill="none" stroke={color} strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" />
+      <path d={`${path} L100,36 L0,36 Z`} fill="var(--accent-soft)" opacity="0.5" />
+      <path d={path} fill="none" stroke={color} strokeWidth="1.4" strokeLinejoin="round" strokeLinecap="round" />
     </svg>
   );
 }

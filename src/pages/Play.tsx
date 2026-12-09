@@ -5,12 +5,13 @@ import { Piece } from '../components/Piece';
 import { Badge, Button, Empty, Field, Panel, Segmented } from '../components/ui';
 import { LineChart } from '../components/charts';
 import { EvalBar } from '../components/charts';
+import { AccuracyPanel, KeyMoments, MoveGrade, QualityLegend, QualityTag } from '../components/review';
 import { BOARD_THEMES, CheckpointRecord, GameRecord } from '../lib/types';
 import { engine } from '../lib/engineClient';
 import { buildGame, checkSquareFor, sanList, START_FEN } from '../lib/chess';
 import { randomMove } from '../engine/search';
 import { depthForGeneration, noiseForGeneration } from '../engine/training';
-import { SearchResult } from '../engine/search';
+import { SearchResult, chooseRootCandidate } from '../engine/search';
 import { moveToSan } from '../engine/position';
 import { parsePgn } from '../engine/position';
 import { downloadText, copyText } from '../lib/download';
@@ -21,8 +22,33 @@ import { PIECE_LETTERS } from '../engine/constants';
 import { makeId } from '../lib/profiles';
 import { Teacher, TeacherAnalysis } from '../lib/teacher';
 import { db } from '../lib/db';
+import {
+  classifyMove,
+  isBookMove,
+  keyMoments,
+  MoveReview,
+  QUALITY_COLOR,
+  QUALITY_META,
+  sacrificeCp,
+} from '../lib/review';
+import { describeSearch } from '../lib/insight';
+import {
+  paceCopy,
+  randomMoverWindow,
+  sampleThinkWindow,
+  searchBudgetMs,
+  settleMs,
+  ThinkMood,
+  ThinkWindow,
+} from '../lib/pacing';
 
 type Opponent = 'profile' | 'checkpoint' | 'human' | 'ai-vs-ai' | 'random';
+type ThinkPace = 'instant' | 'human' | 'deep';
+
+function mateInFromScore(score: number): number | null {
+  if (Math.abs(score) < 99_000) return null;
+  return Math.sign(score) * Math.ceil((100_000 - Math.abs(score)) / 2);
+}
 
 const PROMO_CHOICES = [5, 4, 3, 2];
 
@@ -38,6 +64,14 @@ export function Play() {
   const [selected, setSelected] = useState<number | null>(null);
   const [promotion, setPromotion] = useState<{ from: number; to: number } | null>(null);
   const [thinking, setThinking] = useState<SearchResult | null>(null);
+  const [thinkingFen, setThinkingFen] = useState('');
+  const [choice, setChoice] = useState<{ fen: string; uci: string; san: string; score: number } | null>(null);
+  const [lastMoveReview, setLastMoveReview] = useState<MoveReview | null>(null);
+  const [reviews, setReviews] = useState<MoveReview[]>([]);
+  const [thinkPace, setThinkPace] = useState<ThinkPace>('human');
+  const [thinkSeconds, setThinkSeconds] = useState(0);
+  const [thinkPlan, setThinkPlan] = useState<ThinkWindow | null>(null);
+  const [lastThink, setLastThink] = useState<ThinkWindow | null>(null);
   const [busy, setBusy] = useState(false);
   const [manualResult, setManualResult] = useState<'1-0' | '0-1' | '1/2-1/2' | null>(null);
   const [manualReason, setManualReason] = useState('');
@@ -57,6 +91,19 @@ export function Play() {
   const analysisRef = useRef(0);
   const savedRef = useRef('');
   const teacherRef = useRef<Teacher | null>(null);
+  const movesRef = useRef<string[]>([]);
+  const gameCreatedAtRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    movesRef.current = moves;
+  }, [moves]);
+
+  const invalidateAnalysis = useCallback(() => {
+    analysisRef.current += 1;
+    setAnalysing(false);
+    setAnalysisProgress(0);
+    setAnalysis(null);
+  }, []);
 
   const theme = BOARD_THEMES.find((entry) => entry.id === settings.boardTheme) ?? BOARD_THEMES[0];
   const game = useMemo(() => buildGame(startFen, moves), [startFen, moves]);
@@ -90,7 +137,10 @@ export function Play() {
       setMoves(handoff.moves);
       setViewPly(handoff.moves.length);
       setEvalByPly(handoff.moves.map(() => null));
+      setReviews([]);
+      setLastMoveReview(null);
       setSavedKey('');
+      gameCreatedAtRef.current = null;
     }
   }, []);
 
@@ -109,6 +159,12 @@ export function Play() {
     setSelected(null);
     setPromotion(null);
     setThinking(null);
+    setThinkingFen('');
+    setLastMoveReview(null);
+    setReviews([]);
+    setThinkSeconds(0);
+    setThinkPlan(null);
+    setLastThink(null);
     setBusy(false);
     setManualResult(null);
     setManualReason('');
@@ -120,12 +176,14 @@ export function Play() {
     setTeacherError(null);
     setSavedKey('');
     setGameId(null);
+    gameCreatedAtRef.current = null;
     setPgnOpen(false);
     setPgnText('');
   }, []);
 
   const commitAiMove = useCallback(
-    (uci: string, whiteScore: number | null) => {
+    (uci: string, whiteScore: number | null, review?: MoveReview | null) => {
+      invalidateAnalysis();
       setMoves((previous) => [...previous, uci]);
       setViewPly(moves.length + 1);
       setEvalByPly((previous) => {
@@ -133,69 +191,253 @@ export function Play() {
         next.push(whiteScore);
         return next;
       });
+      if (review) {
+        setReviews((previous) =>
+          [...previous.filter((entry) => entry.ply !== review.ply), review].sort((a, b) => a.ply - b.ply),
+        );
+        setLastMoveReview(review);
+      }
     },
-    [moves.length],
+    [moves.length, invalidateAnalysis],
   );
 
   useEffect(() => {
     if (!isAiTurn || over || !live) return;
     const token = (requestRef.current += 1);
-    const turn = game.turn;
+    const turn = game.turn as 0 | 1;
+    const fen = game.fen();
+    const history = game.hashHistory();
+    const startedAt = Date.now();
+    const mood: ThinkMood = thinkPace === 'instant' ? 'quick' : thinkPace;
+    const legalMoves = game.legalMoves().length;
+    // A fresh window every turn: sometimes a snap reply, sometimes a long
+    // think. Forced moves and book moves are quick, the way people play them.
+    const plan =
+      opponent === 'random'
+        ? randomMoverWindow()
+        : sampleThinkWindow(mood, {
+            forced: legalMoves <= 1,
+            book: isBookMove(startFen, moves),
+            legalMoves,
+            ply: moves.length,
+          });
+    const budget = plan.ms;
     setThinking(null);
+    setThinkingFen(fen);
+    setChoice(null);
     setEngineError(null);
-    const timer = window.setTimeout(async () => {
+    setThinkPlan(plan);
+    setLastThink(null);
+    setBusy(true);
+    let timer: number | undefined;
+    let commitTimer: number | undefined;
+
+    // One clock owns the whole turn: wait out the window, then commit.
+    const holdAndCommit = async (commit: () => void) => {
+      const remaining = settleMs(budget - (Date.now() - startedAt));
+      await new Promise<void>((resolve) => {
+        commitTimer = window.setTimeout(resolve, remaining);
+      });
       if (token !== requestRef.current) return;
-      setBusy(true);
+      setLastThink({ ms: Date.now() - startedAt, label: plan.label });
+      setThinkPlan(null);
+      commit();
+    };
+
+    const run = async () => {
+      if (token !== requestRef.current) return;
       try {
         if (opponent === 'random') {
-          const move = randomMove(game.position);
-          if (token !== requestRef.current) return;
-          if (move) {
+          await holdAndCommit(() => {
+            const move = randomMove(game.position);
+            if (!move) return;
             const uci = `${'abcdefgh'[move.from & 15]}${(move.from >> 4) + 1}${'abcdefgh'[move.to & 15]}${(move.to >> 4) + 1}${move.promo ? PIECE_LETTERS[move.promo] : ''}`;
             commitAiMove(uci, null);
-            setThinking(null);
-          }
+          });
           return;
         }
+
+        // Human pace is not a cosmetic delay: the unit gets a real,
+        // time-limited search at a deeper root than its trained baseline.
+        const searchDepth = Math.min(
+          6,
+          opponentDepth + (thinkPace === 'human' ? 2 : thinkPace === 'deep' ? 3 : 0),
+        );
+        // The search gets part of the window, never all of it. The rest is the
+        // visible pause after the engine already knows its move.
+        const searchTime = searchBudgetMs(budget, mood);
         const result = await engine().think({
-          fen: game.fen(),
+          fen,
           weights: opponentWeights,
-          depth: opponentDepth,
-          noiseCp: opponentNoise,
-          nodeLimit: opponentDepth <= 1 ? 2600 : opponentDepth === 2 ? 16_000 : 45_000,
-          history: game.hashHistory(),
+          depth: searchDepth,
+          noiseCp: 0,
+          nodeLimit: searchDepth <= 2 ? 24_000 : searchDepth === 3 ? 90_000 : 220_000,
+          timeMs: searchTime,
+          history,
           exactRoot: true,
-          maxCandidates: 8,
+          maxCandidates: 24,
           wantSan: true,
         });
         if (token !== requestRef.current) return;
         setThinking(result);
-        if (result.bestUci) {
+        const best = result.candidates[0];
+        if (!best) {
+          const bestUci = result.bestUci;
+          if (!bestUci) {
+            setThinkPlan(null);
+            return;
+          }
           const whiteCp = turn === 0 ? result.score : -result.score;
-          commitAiMove(result.bestUci, whiteCp);
+          await holdAndCommit(() => commitAiMove(bestUci, whiteCp));
+          return;
         }
+
+        // The profile's noise is real: choose among the moves it can justify,
+        // not always the engine's first line.
+        const chosen = chooseRootCandidate(result.candidates, opponentNoise) ?? best;
+        setChoice({ fen, uci: chosen.uci, san: chosen.san || chosen.uci, score: chosen.score });
+        let review: MoveReview | null = null;
+        const move = game.position.moveFromUci(chosen.uci);
+        if (move) {
+          const before = game.position.clone();
+          const after = game.position.clone();
+          after.makeMove(move);
+          review = classifyMove({
+            ply: moves.length + 1,
+            uci: chosen.uci,
+            san: chosen.san || chosen.uci,
+            bestUci: best.uci,
+            bestSan: best.san || best.uci,
+            bestCp: best.score,
+            playedCp: chosen.score,
+            secondCp: result.candidates[1]?.score ?? null,
+            legalMoves: before.legalMoves().length,
+            inBook: isBookMove(startFen, [...moves, chosen.uci]),
+            sacrificeCp: sacrificeCp(before, after, turn),
+            bestMateIn: mateInFromScore(best.score),
+            playedMateIn: mateInFromScore(chosen.score),
+            evalBeforeWhite: turn === 0 ? best.score : -best.score,
+            evalAfterWhite: turn === 0 ? chosen.score : -chosen.score,
+          });
+        }
+
+        // A human would not snap the move the instant the search finishes.
+        const whiteCp = review
+          ? review.evalAfterWhite
+          : turn === 0
+            ? chosen.score
+            : -chosen.score;
+        await holdAndCommit(() => commitAiMove(chosen.uci, whiteCp, review));
       } catch (error) {
         if (token === requestRef.current) {
+          setThinkPlan(null);
           setEngineError(error instanceof Error ? error.message : 'The engine failed to produce a move');
         }
       } finally {
         if (token === requestRef.current) setBusy(false);
       }
-    }, opponent === 'ai-vs-ai' ? 420 : 170);
+    };
+
+    // A short paint delay, small enough to sit inside every plan window.
+    timer = window.setTimeout(() => void run(), 60);
     return () => {
       window.clearTimeout(timer);
+      if (commitTimer) window.clearTimeout(commitTimer);
       requestRef.current += 1;
+      setThinkPlan(null);
+      setBusy(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [moves.length, live, over, opponent, humanColor, isAiTurn, checkpointId]);
+
+  useEffect(() => {
+    if (!busy) {
+      setThinkSeconds(0);
+      return;
+    }
+    setThinkSeconds(0);
+    const interval = window.setInterval(() => setThinkSeconds((value) => value + 0.1), 100);
+    return () => window.clearInterval(interval);
+  }, [busy]);
+
+  const gradeHumanMove = useCallback(
+    async (input: {
+      beforeFen: string;
+      uci: string;
+      san: string;
+      ply: number;
+      turn: 0 | 1;
+      line: string[];
+    }) => {
+      if (!activeProfile) return;
+      try {
+        const result = await engine().think({
+          fen: input.beforeFen,
+          weights: activeProfile.weights,
+          depth: 2,
+          nodeLimit: 18_000,
+          exactRoot: true,
+          maxCandidates: 24,
+          wantSan: true,
+        });
+        // The board may have moved on (undo, new game) while the grade ran.
+        if (movesRef.current[input.ply - 1] !== input.uci) return;
+        const best = result.candidates[0];
+        const played = result.candidates.find((candidate) => candidate.uci === input.uci);
+        if (!best || !played) return;
+        const before = buildGame(input.beforeFen, []).position;
+        const after = before.clone();
+        const move = after.moveFromUci(input.uci);
+        if (!move) return;
+        after.makeMove(move);
+        const review = classifyMove({
+          ply: input.ply,
+          uci: input.uci,
+          san: input.san,
+          bestUci: best.uci,
+          bestSan: best.san || best.uci,
+          bestCp: best.score,
+          playedCp: played.score,
+          secondCp: result.candidates[1]?.score ?? null,
+          legalMoves: before.legalMoves().length,
+          inBook: isBookMove(startFen, input.line),
+          sacrificeCp: sacrificeCp(before, after, input.turn),
+          bestMateIn: mateInFromScore(best.score),
+          playedMateIn: mateInFromScore(played.score),
+          evalBeforeWhite: input.turn === 0 ? best.score : -best.score,
+          evalAfterWhite: input.turn === 0 ? played.score : -played.score,
+        });
+        setReviews((previous) =>
+          [...previous.filter((entry) => entry.ply !== review.ply), review].sort((a, b) => a.ply - b.ply),
+        );
+        setEvalByPly((previous) => {
+          const next = previous.slice();
+          next[input.ply - 1] = review.evalAfterWhite;
+          return next;
+        });
+        setLastMoveReview(review);
+      } catch {
+        // Live grading is best-effort; the manual game review still works.
+      }
+    },
+    [activeProfile, startFen],
+  );
 
   const applyHumanMove = useCallback(
     (from: number, to: number, promo = 0) => {
       const legal = game.legalMoves();
       const move = legal.find((entry) => entry.from === from && entry.to === to && (!entry.promo || entry.promo === promo));
       if (!move) return;
-      setMoves((previous) => [...previous, `${'abcdefgh'[move.from & 15]}${(move.from >> 4) + 1}${'abcdefgh'[move.to & 15]}${(move.to >> 4) + 1}${move.promo ? PIECE_LETTERS[move.promo] : ''}`]);
-      setViewPly(moves.length + 1);
+      const uci = `${'abcdefgh'[move.from & 15]}${(move.from >> 4) + 1}${'abcdefgh'[move.to & 15]}${
+        (move.to >> 4) + 1
+      }${move.promo ? PIECE_LETTERS[move.promo] : ''}`;
+      const ply = moves.length + 1;
+      const beforeFen = game.fen();
+      const turn = game.turn as 0 | 1;
+      const san = moveToSan(game.position, move);
+      invalidateAnalysis();
+      setMoves((previous) => [...previous, uci]);
+      setViewPly(ply);
       setEvalByPly((previous) => {
         const next = previous.slice(0, moves.length);
         next.push(null);
@@ -203,8 +445,16 @@ export function Play() {
       });
       setSelected(null);
       setThinking(null);
+      setLastThink(null);
+      // Give the AI's own search the worker first, then grade the human move
+      // once the reply is already on its way. The grade is a courtesy, not
+      // part of the opponent's thinking time.
+      window.setTimeout(
+        () => void gradeHumanMove({ beforeFen, uci, san, ply, turn, line: [...moves, uci] }),
+        500,
+      );
     },
-    [game, moves.length],
+    [game, moves, gradeHumanMove, invalidateAnalysis],
   );
 
   const onSquareClick = (square: number) => {
@@ -223,6 +473,19 @@ export function Play() {
     else setSelected(null);
   };
 
+  const tryBoardMove = (from: number, to: number) => {
+    if (!live || over || busy || opponent === 'ai-vs-ai') return;
+    if (opponent !== 'human' && game.turn !== humanSide) return;
+    const target = game.legalMoves().find((move) => move.from === from && move.to === to);
+    if (!target) return;
+    if (target.promo) {
+      setSelected(from);
+      setPromotion({ from, to });
+      return;
+    }
+    applyHumanMove(from, to);
+  };
+
   const legalTargets = useMemo(() => {
     if (selected == null) return [];
     return game
@@ -233,6 +496,7 @@ export function Play() {
 
   const undo = () => {
     requestRef.current += 1;
+    invalidateAnalysis();
     let remove = 1;
     if (opponent !== 'human' && opponent !== 'ai-vs-ai') {
       remove = game.turn === humanSide ? 2 : 1;
@@ -241,12 +505,19 @@ export function Play() {
     setMoves(moves.slice(0, nextLength));
     setViewPly(nextLength);
     setEvalByPly(evalByPly.slice(0, nextLength));
+    setReviews((previous) => previous.filter((review) => review.ply <= nextLength));
+    setLastMoveReview(null);
     setSelected(null);
     setThinking(null);
+    setThinkingFen('');
+    setChoice(null);
+    setThinkPlan(null);
+    setLastThink(null);
     setManualResult(null);
     setSavedKey('');
     savedRef.current = '';
     setGameId(null);
+    gameCreatedAtRef.current = null;
   };
 
   const resign = () => {
@@ -260,7 +531,8 @@ export function Play() {
   useEffect(() => {
     if (!over || !moves.length || !live) return;
     if (!settings.autoSave) return;
-    const key = `${startFen}|${moves.join(' ')}|${resultCode}`;
+    const analysisKey = analysis ? analysis.map((entry) => entry.evalCp).join(',') : 'none';
+    const key = `${startFen}|${moves.join(' ')}|${resultCode}|${analysisKey}`;
     if (savedRef.current === key) return;
     savedRef.current = key;
     const sanHistory = sanList(startFen, moves);
@@ -285,10 +557,12 @@ export function Play() {
     } catch {
       pgn = sanHistory.map((entry) => entry.san).join(' ');
     }
+    const createdAt = gameCreatedAtRef.current ?? Date.now();
+    gameCreatedAtRef.current = createdAt;
     const record: GameRecord = {
       id: gameId ?? makeId('game'),
       profileId: activeProfile?.id ?? 'local',
-      createdAt: Date.now(),
+      createdAt,
       pgn,
       moves,
       startFen,
@@ -311,31 +585,65 @@ export function Play() {
     if (!activeProfile || analysing || !moves.length) return;
     const token = (analysisRef.current += 1);
     setAnalysing(true);
-    setAnalysis([]);
     setAnalysisProgress(0);
     const limit = Math.min(moves.length, 44);
     const replay = buildGame(startFen, []);
     const collected: { ply: number; evalCp: number }[] = [];
+    const graded: MoveReview[] = [];
     try {
       for (let index = 0; index < limit; index += 1) {
         if (analysisRef.current !== token) break;
         const state = replay.status();
         if (state.over) break;
+        const positionBefore = replay.position.clone();
+        const turn = positionBefore.turn as 0 | 1;
         const result = await engine().think({
           fen: replay.fen(),
           weights: activeProfile.weights,
           depth: 2,
-          nodeLimit: 7000,
+          nodeLimit: 9000,
           exactRoot: true,
-          maxCandidates: 1,
-          wantSan: false,
+          maxCandidates: 40,
+          wantSan: true,
         });
-        const whiteCp = replay.turn === 0 ? result.score : -result.score;
-        collected.push({ ply: index, evalCp: whiteCp });
+        if (analysisRef.current !== token) break;
+        const best = result.candidates[0];
+        const played = result.candidates.find((candidate) => candidate.uci === moves[index]);
+        let evalAfterWhite = turn === 0 ? result.score : -result.score;
+        if (best && played) {
+          const after = positionBefore.clone();
+          const move = after.moveFromUci(moves[index]);
+          if (move) after.makeMove(move);
+          evalAfterWhite = turn === 0 ? played.score : -played.score;
+          graded.push(
+            classifyMove({
+              ply: index + 1,
+              uci: moves[index],
+              san: sanMoves[index]?.san ?? moves[index],
+              bestUci: best.uci,
+              bestSan: best.san || best.uci,
+              bestCp: best.score,
+              playedCp: played.score,
+              secondCp: result.candidates[1]?.score ?? null,
+              legalMoves: positionBefore.legalMoves().length,
+              inBook: isBookMove(startFen, moves.slice(0, index + 1)),
+              sacrificeCp: sacrificeCp(positionBefore, after, turn),
+              bestMateIn: mateInFromScore(best.score),
+              playedMateIn: mateInFromScore(played.score),
+              evalBeforeWhite: turn === 0 ? best.score : -best.score,
+              evalAfterWhite,
+            }),
+          );
+        }
+        collected.push({ ply: index, evalCp: evalAfterWhite });
         replay.playUci(moves[index]);
         setAnalysisProgress(index + 1);
       }
-      if (analysisRef.current === token) setAnalysis(collected);
+      if (analysisRef.current === token) {
+        setAnalysis(collected);
+        setReviews(graded);
+        setLastMoveReview(null);
+      }
     } catch (error) {
       notify(error instanceof Error ? error.message : 'Analysis failed');
     } finally {
@@ -373,17 +681,22 @@ export function Play() {
       const parsed = parsePgn(pgnText);
       if (!parsed.moves.length) throw new Error('No moves found in that PGN.');
       requestRef.current += 1;
+      invalidateAnalysis();
       setStartFen(parsed.startFen);
       setMoves(parsed.moves);
       setViewPly(parsed.moves.length);
       setEvalByPly(parsed.moves.map(() => null));
-      setAnalysis(null);
+      setReviews([]);
+      setLastMoveReview(null);
       setManualResult(parsed.result === '*' ? null : parsed.result);
       setManualReason(parsed.result === '*' ? '' : 'Imported PGN result');
       setPgnOpen(false);
       setSelected(null);
       setSavedKey('');
       setGameId(null);
+      setThinkPlan(null);
+      setLastThink(null);
+      gameCreatedAtRef.current = null;
       notify(`Imported ${parsed.moves.length} plies.`);
     } catch (error) {
       notify(error instanceof Error ? error.message : 'Could not read that PGN');
@@ -432,23 +745,46 @@ export function Play() {
 
   const pvSan = useMemo(() => {
     if (!thinking?.pv.length) return [];
-    return sanList(game.fen(), thinking.pv).map((entry) => entry.san);
-  }, [thinking, game]);
+    return sanList(thinkingFen || game.fen(), thinking.pv).map((entry) => entry.san);
+  }, [thinking, thinkingFen, game]);
 
-  const blunders = useMemo(() => {
-    if (!analysis || analysis.length < 2) return [];
-    const output: { ply: number; swing: number; san: string; before: number; after: number }[] = [];
-    for (let index = 1; index < analysis.length; index += 1) {
-      const before = analysis[index - 1].evalCp;
-      const after = analysis[index].evalCp;
-      const mover = index % 2 === 1 ? 1 : -1;
-      const swing = (after - before) * mover;
-      if (swing < -120) {
-        output.push({ ply: index, swing, san: sanMoves[index - 1]?.san ?? moves[index - 1], before, after });
-      }
+  const thoughtStory = useMemo(
+    () =>
+      thinking && thinkingFen
+        ? describeSearch(
+            thinkingFen,
+            thinking,
+            activeProfile?.weights ?? {},
+            choice && choice.fen === thinkingFen ? choice : undefined,
+          )
+        : null,
+    [thinking, thinkingFen, activeProfile, choice],
+  );
+
+  const readoutCandidates = useMemo(() => {
+    if (!thinking) return [];
+    const list = thinking.candidates.slice(0, 5);
+    if (choice && choice.fen === thinkingFen) {
+      const picked = thinking.candidates.find((candidate) => candidate.uci === choice.uci);
+      if (picked && !list.some((candidate) => candidate.uci === picked.uci)) list.push(picked);
     }
-    return output.sort((a, b) => a.swing - b.swing).slice(0, 6);
-  }, [analysis, sanMoves, moves]);
+    return list;
+  }, [thinking, choice, thinkingFen]);
+
+  const reviewByPly = useMemo(() => new Map(reviews.map((review) => [review.ply, review])), [reviews]);
+  const reviewMoments = useMemo(() => keyMoments(reviews, 6), [reviews]);
+  const whiteName =
+    opponent === 'ai-vs-ai'
+      ? 'BottleNeckMaster A'
+      : humanColor === 'w'
+        ? 'You'
+        : `${activeProfile?.name ?? 'Unit'} · G${opponentGeneration}`;
+  const blackName =
+    opponent === 'ai-vs-ai'
+      ? 'BottleNeckMaster B'
+      : humanColor === 'w'
+        ? `${activeProfile?.name ?? 'Unit'} · G${opponentGeneration}`
+        : 'You';
 
   const boardFen = shownGame.fen();
   const lastMove = shownGame.lastMove();
@@ -476,8 +812,25 @@ export function Play() {
               <Badge tone={opponent === 'human' ? 'neutral' : 'accent'}>
                 {opponent === 'human' ? 'human' : `gen ${opponentGeneration}`}
               </Badge>
-              {busy && <span className="thinking-pulse">thinking</span>}
-              {!busy && thinking && <span className="mono-hint">depth {thinking.depth}</span>}
+              {lastMoveReview && <QualityTag quality={lastMoveReview.quality} compact />}
+              {busy ? (
+                <span
+                  className="thinking-pulse"
+                  title={
+                    thinkPlan
+                      ? `${thinkPlan.label} · planned ${(thinkPlan.ms / 1000).toFixed(1)} s this turn`
+                      : undefined
+                  }
+                >
+                  thinking · {thinkSeconds.toFixed(1)}s
+                </span>
+              ) : lastThink ? (
+                <span className="mono-hint" title={lastThink.label}>
+                  thought {(lastThink.ms / 1000).toFixed(1)}s
+                </span>
+              ) : thinking ? (
+                <span className="mono-hint">depth {thinking.depth}</span>
+              ) : null}
             </div>
           </div>
 
@@ -503,6 +856,7 @@ export function Play() {
               targets={legalTargets}
               checkSquare={checkSquareFor(shownGame)}
               onSquareClick={onSquareClick}
+              onMoveAttempt={tryBoardMove}
               coordinates={settings.coordinates}
               interactive={live && !over && !busy && opponent !== 'ai-vs-ai' && (opponent === 'human' || game.turn === humanSide)}
             />
@@ -623,32 +977,65 @@ export function Play() {
                 ariaLabel="Choose your colour"
               />
             </Field>
+            <Field label="Unit pace" hint="Different every move">
+              <Segmented
+                options={[
+                  { value: 'instant', label: 'Quick' },
+                  { value: 'human', label: 'Human' },
+                  { value: 'deep', label: 'Deep' },
+                ]}
+                value={thinkPace}
+                onChange={setThinkPace}
+                ariaLabel="Unit thinking pace"
+              />
+            </Field>
             <div className="setup-note">
               {opponent === 'ai-vs-ai'
                 ? 'Both sides are played by the selected model. Sit back and watch.'
                 : opponent === 'human'
                   ? 'Pass the device between moves. No clocks, no accounts.'
-                  : `The unit searches ${opponentDepth} ply with ${opponentNoise} cp of move noise.`}
+                  : opponent === 'random'
+                    ? 'Random mover: any legal move goes, but it still takes its time like a person.'
+                    : thinkPace === 'instant'
+                      ? `${paceCopy('quick')} It uses its trained ${opponentDepth}-ply search with ${opponentNoise} cp of move noise.`
+                      : `${paceCopy(thinkPace)} It looks beyond its ${opponentDepth}-ply baseline and adds ${opponentNoise} cp of move noise.`}
             </div>
           </Panel>
 
           <Panel
             title="Engine readout"
-            meta={thinking ? `depth ${thinking.depth}` : busy ? 'searching' : 'waiting'}
+            meta={
+              thinkPlan
+                ? `${thinkPlan.label} · ${(thinkPlan.ms / 1000).toFixed(1)} s`
+                : thinking
+                  ? `depth ${thinking.depth}`
+                  : busy
+                    ? 'searching'
+                    : 'waiting'
+            }
             actions={<Badge tone="neutral">local worker</Badge>}
           >
             {busy && !thinking ? (
-              <div className="thinking-skeleton" aria-label="Engine calculating">
-                <span />
-                <span />
-                <span />
+              <div>
+                <div className="thinking-skeleton" aria-label="Engine calculating">
+                  <span />
+                  <span />
+                  <span />
+                </div>
+                {thinkPlan && (
+                  <p className="panel-note">
+                    {thinkPlan.label} · about {(thinkPlan.ms / 1000).toFixed(1)} s this turn, the way a person
+                    answers some moves fast and others slowly.
+                  </p>
+                )}
               </div>
             ) : thinking ? (
               <div className="thinking-panel">
                 <div className="thinking-metrics">
                   <span>
                     <em>eval</em>
-                    {formatCp(thinking.score, thinking.mateIn)} pawns
+                    {formatCp(thinking.score, thinking.mateIn)}
+                    {thinking.mateIn == null ? ' pawns' : ''}
                   </span>
                   <span>
                     <em>nodes</em>
@@ -659,15 +1046,22 @@ export function Play() {
                     {formatDuration(thinking.timeMs)}
                   </span>
                 </div>
+                {thoughtStory && <p className="thought-headline">{thoughtStory.headline}</p>}
                 <div className="candidate-list">
-                  {thinking.candidates.slice(0, 5).map((candidate, index) => {
-                    const best = Math.abs(thinking.candidates[0].score) || 1;
+                  {readoutCandidates.map((candidate, index) => {
                     const share = Math.max(6, 100 - (Math.abs(thinking.candidates[0].score - candidate.score) / 400) * 100);
+                    const picked = choice?.fen === thinkingFen && choice.uci === candidate.uci;
                     return (
-                      <div className={`candidate ${index === 0 ? 'best' : ''}`} key={candidate.uci}>
-                        <span className="candidate-move">{candidate.san || candidate.uci}</span>
+                      <div
+                        className={`candidate ${index === 0 ? 'best' : ''} ${picked ? 'chosen' : ''}`}
+                        key={candidate.uci}
+                      >
+                        <span className="candidate-move">
+                          {candidate.san || candidate.uci}
+                          {picked && <em className="chosen-mark">played</em>}
+                        </span>
                         <span className="candidate-line">
-                          {candidate.pv.slice(0, 3).join(' ')}
+                          {(candidate.pvSan ?? candidate.pv).slice(1, 4).join(' ')}
                         </span>
                         <span className="candidate-score">{formatCp(candidate.score)}</span>
                         <span className="candidate-bar">
@@ -679,13 +1073,40 @@ export function Play() {
                 </div>
                 {pvSan.length > 0 && (
                   <div className="pv-line">
-                    <span className="mono-label">PRINCIPAL VARIATION</span>
+                    <span className="mono-label">
+                      {thinking && choice && choice.uci !== thinking.bestUci
+                        ? 'TOP CHOICE LINE'
+                        : 'PRINCIPAL VARIATION'}
+                    </span>
                     <p>{pvSan.join(' ')}</p>
+                  </div>
+                )}
+                {thoughtStory && (
+                  <div className="thought-narrative">
+                    {thoughtStory.lines.slice(0, 3).map((line, index) => (
+                      <p key={index}>{line}</p>
+                    ))}
                   </div>
                 )}
               </div>
             ) : (
               <Empty title="No search yet">Make a move, or watch the unit think.</Empty>
+            )}
+                            {busy && thinking && thinkPlan && (
+                  <p className="panel-note">
+                    The search ran for {formatDuration(thinking.timeMs)} at depth {thinking.depth}. This turn is a{' '}
+                    {thinkPlan.label} of about {(thinkPlan.ms / 1000).toFixed(1)} s, so the move lands when the
+                    window ends.
+                  </p>
+                )}
+                {lastMoveReview && (
+                  <div className={`last-move-review tone-${QUALITY_META[lastMoveReview.quality].tone}`}>
+                <div className="last-move-review-head">
+                  <QualityTag quality={lastMoveReview.quality} />
+                  <span className="mono-hint">graded move</span>
+                </div>
+                <p>{lastMoveReview.note}</p>
+              </div>
             )}
           </Panel>
 
@@ -784,14 +1205,20 @@ export function Play() {
                       className={viewPly === row * 2 + 1 ? 'active' : ''}
                       onClick={() => setViewPly(row * 2 + 1)}
                     >
-                      {sanMoves[row * 2]?.san}
+                      <span className="move-san">
+                        <MoveGrade review={reviewByPly.get(row * 2 + 1)} />
+                        {sanMoves[row * 2]?.san}
+                      </span>
                     </button>
                     <button
                       className={viewPly === row * 2 + 2 ? 'active' : ''}
                       onClick={() => setViewPly(row * 2 + 2)}
                       disabled={!sanMoves[row * 2 + 1]}
                     >
-                      {sanMoves[row * 2 + 1]?.san ?? ''}
+                      <span className="move-san">
+                        <MoveGrade review={reviewByPly.get(row * 2 + 2)} />
+                        {sanMoves[row * 2 + 1]?.san ?? ''}
+                      </span>
                     </button>
                   </div>
                 ))}
@@ -805,7 +1232,12 @@ export function Play() {
             title="Review"
             meta={analysis ? `${analysis.length} positions` : 'depth 2'}
             actions={
-              <Button size="sm" onClick={runAnalysis} disabled={analysing || !moves.length}>
+              <Button
+                size="sm"
+                onClick={runAnalysis}
+                disabled={analysing || !moves.length || !over}
+                title={!over ? 'Finish the game to run the full review' : undefined}
+              >
                 {analysing ? `Analysing ${analysisProgress}` : 'Analyse game'}
               </Button>
             }
@@ -814,27 +1246,43 @@ export function Play() {
               <>
                 <LineChart
                   points={evalPoints}
-                  height={130}
+                  height={150}
+                  zeroLine
                   formatValue={(value) => `${(value / 100).toFixed(1)}`}
                   emptyLabel="Analyse the game to chart evaluations"
                   color="var(--copper)"
+                  pointColor={
+                    analysis?.length
+                      ? (_point, index) => {
+                          const review = reviewByPly.get(index + 1);
+                          return review ? QUALITY_COLOR[review.quality] : undefined;
+                        }
+                      : undefined
+                  }
                 />
-                {blunders.length > 0 ? (
-                  <ul className="blunder-list">
-                    {blunders.map((entry) => (
-                      <li key={entry.ply}>
-                        <button onClick={() => setViewPly(entry.ply)}>
-                          <span>{sanMoves[entry.ply - 1]?.san}</span>
-                          <em>
-                            {formatCp(entry.before)} → {formatCp(entry.after)}
-                          </em>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
+                {reviews.length > 0 ? (
+                  <>
+                    <AccuracyPanel reviews={reviews} whiteName={whiteName} blackName={blackName} />
+                    <KeyMoments moments={reviewMoments} onSelect={(ply) => setViewPly(ply)} />
+                    <QualityLegend />
+                    <p className="panel-note">
+                      Local review: each grade compares the move with the engine’s best move in the same
+                      position. “Brilliant” requires a sound sacrifice; “Book” comes from the small opening
+                      book. No external engine is involved.
+                    </p>
+                    {!over && moves.length > 0 && (
+                      <p className="panel-note">The full pass opens when the game is over.</p>
+                    )}
+                    {moves.length > 44 && (
+                      <p className="panel-note">
+                        This pass covers the first 44 plies so the local worker stays responsive.
+                      </p>
+                    )}
+                  </>
                 ) : (
                   <p className="panel-note">
-                    {analysis ? 'No swing larger than 1.2 pawns in this pass.' : 'Evaluation swing review.'}
+                    Run “Analyse game” to grade every move and see the accuracy score. The unit judges itself;
+                    no external engine is involved.
                   </p>
                 )}
               </>

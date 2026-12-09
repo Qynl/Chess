@@ -2,13 +2,15 @@ import React, { useEffect, useState } from 'react';
 import { AppProvider, useApp } from './state/AppContext';
 import { Overview } from './pages/Overview';
 import { Play } from './pages/Play';
+import { Watch } from './pages/Watch';
+import { Learn } from './pages/Learn';
 import { Training } from './pages/Training';
 import { Thinking } from './pages/Thinking';
 import { MyAI } from './pages/MyAI';
 import { Settings } from './pages/Settings';
 import { PHASE_LABELS } from './lib/labels';
 
-type Route = 'overview' | 'play' | 'training' | 'thinking' | 'myai' | 'settings';
+type Route = 'overview' | 'play' | 'watch' | 'learn' | 'training' | 'thinking' | 'myai' | 'settings';
 
 const ROUTES: {
   key: Route;
@@ -18,12 +20,14 @@ const ROUTES: {
   title: string;
   subtitle: string;
 }[] = [
-  { key: 'overview', label: 'Overview', short: 'Overview', index: '01', title: 'Overview', subtitle: 'Unit telemetry and the learning loop' },
+  { key: 'overview', label: 'Overview', short: 'Home', index: '01', title: 'Overview', subtitle: 'Unit telemetry and the learning loop' },
   { key: 'play', label: 'Play', short: 'Play', index: '02', title: 'Play', subtitle: 'The arena' },
-  { key: 'training', label: 'Training Lab', short: 'Lab', index: '03', title: 'Training Lab', subtitle: 'Generation loop' },
-  { key: 'thinking', label: 'Thinking', short: 'Think', index: '04', title: 'Thinking', subtitle: 'Inside one search' },
-  { key: 'myai', label: 'My AI', short: 'AI', index: '05', title: 'My AI', subtitle: 'Model, weights and lineage' },
-  { key: 'settings', label: 'Settings', short: 'Set', index: '06', title: 'Settings', subtitle: 'Local configuration' },
+  { key: 'watch', label: 'Watch', short: 'Watch', index: '03', title: 'Watch', subtitle: 'Live from the lab' },
+  { key: 'learn', label: 'Learn', short: 'Learn', index: '04', title: 'Learn', subtitle: 'Lessons and coaching' },
+  { key: 'training', label: 'Training Lab', short: 'Lab', index: '05', title: 'Training Lab', subtitle: 'Generation loop' },
+  { key: 'thinking', label: 'Thinking', short: 'Think', index: '06', title: 'Thinking', subtitle: 'Inside one search' },
+  { key: 'myai', label: 'My AI', short: 'AI', index: '07', title: 'My AI', subtitle: 'Model, weights and lineage' },
+  { key: 'settings', label: 'Settings', short: 'Set', index: '08', title: 'Settings', subtitle: 'Local configuration' },
 ];
 
 function parseRoute(): Route {
@@ -49,6 +53,22 @@ function NavIcon({ route }: { route: Route }) {
         <svg {...common} fill="none" stroke="currentColor" strokeWidth="1.2">
           <rect x="2" y="2" width="12" height="12" />
           <path d="M2 6h12M6 2v12M10 6v8M6 10h8" />
+        </svg>
+      );
+    case 'watch':
+      return (
+        <svg {...common} fill="none" stroke="currentColor" strokeWidth="1.2">
+          <path d="M1.6 8c1.8-3.1 4-4.7 6.4-4.7S12.6 4.9 14.4 8c-1.8 3.1-4 4.7-6.4 4.7S3.4 11.1 1.6 8z" />
+          <circle cx="8" cy="8" r="2.1" />
+          <path d="M8 3.3V1.6M8 14.4v-1.7" opacity=".45" />
+        </svg>
+      );
+    case 'learn':
+      return (
+        <svg {...common} fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round">
+          <path d="M2 6.4 8 3l6 3.4-6 3.4z" />
+          <path d="M4.4 8.2v3.3c0 .8 1.6 1.9 3.6 1.9s3.6-1.1 3.6-1.9V8.2" />
+          <path d="M13 7.2v3.6" />
         </svg>
       );
     case 'training':
@@ -224,6 +244,8 @@ function Shell() {
         <main>
           {route === 'overview' && <Overview />}
           {route === 'play' && <Play />}
+          {route === 'watch' && <Watch />}
+          {route === 'learn' && <Learn />}
           {route === 'training' && <Training />}
           {route === 'thinking' && <Thinking />}
           {route === 'myai' && <MyAI />}

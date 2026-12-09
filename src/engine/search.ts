@@ -41,6 +41,8 @@ export interface RootCandidate {
   san: string;
   score: number;
   pv: string[];
+  /** The same line as SAN, when SAN generation was requested. */
+  pvSan?: string[];
 }
 
 export interface SearchResult {
@@ -384,6 +386,37 @@ export function search(position: Position, options: SearchOptions): SearchResult
     }
   }
 
+  // Give every root candidate a short continuation, so a spectator can read
+  // what the engine expects after *each* move rather than only the best one.
+  if (options.wantSan) {
+    for (const candidate of rootLines.slice(0, 14)) {
+      const line: Move[] = [candidate.move];
+      const cursor = rootPosition.clone();
+      cursor.makeMove(candidate.move);
+      const seen = new Set<number>([cursor.hash]);
+      for (let index = 0; index < 5; index += 1) {
+        const probe = tt.get(cursor.hash);
+        if (!probe?.move) break;
+        const legalMove = cursor.moveFromUci(moveToUci(probe.move));
+        if (!legalMove) break;
+        line.push(legalMove);
+        cursor.makeMove(legalMove);
+        if (seen.has(cursor.hash)) break;
+        seen.add(cursor.hash);
+      }
+      const sanLine: string[] = [];
+      const reader = rootPosition.clone();
+      for (const move of line) {
+        const legalMove = reader.moveFromUci(moveToUci(move));
+        if (!legalMove) break;
+        sanLine.push(moveToSan(reader, legalMove));
+        reader.makeMove(legalMove);
+      }
+      candidate.pv = line.map((move) => moveToUci(move));
+      candidate.pvSan = sanLine;
+    }
+  }
+
   // Convert score to side-to-move perspective (negamax root already is).
   const score = rootLines[0]?.score ?? bestScore;
   const mateIn =
@@ -461,6 +494,27 @@ export function randomMove(position: Position): Move | null {
   const legal = position.legalMoves();
   if (!legal.length) return null;
   return legal[Math.floor(Math.random() * legal.length)];
+}
+
+/**
+ * Pick one of the root candidates with a controllable amount of exploration.
+ * `noiseCp = 0` always takes the engine's best move. Otherwise candidates
+ * within that many centipawns are weighted toward the top.
+ */
+export function chooseRootCandidate(candidates: RootCandidate[], noiseCp = 0): RootCandidate | null {
+  if (!candidates.length) return null;
+  if (noiseCp <= 0) return candidates[0];
+  const best = candidates[0].score;
+  const pool = candidates.filter((candidate) => candidate.score >= best - noiseCp);
+  if (pool.length <= 1) return pool[0] ?? candidates[0];
+  const weights = pool.map((candidate) => 1 + (candidate.score - (best - noiseCp)) / Math.max(1, noiseCp));
+  const total = weights.reduce((sum, value) => sum + value, 0);
+  let roll = Math.random() * total;
+  for (let index = 0; index < pool.length; index += 1) {
+    roll -= weights[index];
+    if (roll <= 0) return pool[index];
+  }
+  return pool[pool.length - 1];
 }
 
 export { MATE_SCORE, INFINITY };
