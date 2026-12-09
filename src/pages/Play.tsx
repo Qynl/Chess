@@ -3,7 +3,7 @@ import { useApp } from '../state/AppContext';
 import { Board } from '../components/Board';
 import { Piece } from '../components/Piece';
 import { Badge, Button, Empty, Field, Panel, Segmented } from '../components/ui';
-import { EvalBar } from '../components/charts';
+import { EvalBar, LineChart } from '../components/charts';
 import { MoveGrade, QualityTag } from '../components/review';
 import { GameReport } from '../components/GameReport';
 import { BOARD_THEMES, CheckpointRecord, GameRecord } from '../lib/types';
@@ -1269,7 +1269,22 @@ export function Play() {
             ) : (
               <Empty title="The board is waiting">Choose an opponent and make a move.</Empty>
             )}
-          </Panel>        </aside>
+                    </Panel>
+
+          {!over && evalPoints.length > 1 && (
+            <Panel title="Evaluation" meta={`${evalPoints.length} plies`}>
+              <LineChart
+                points={evalPoints}
+                height={130}
+                zeroLine
+                formatValue={(value) => (value / 100).toFixed(1)}
+                emptyLabel="Make a move to start the graph"
+                color="var(--copper)"
+              />
+              <p className="panel-note">From White’s side. The full report opens when the game ends.</p>
+            </Panel>
+          )}
+        </aside>
       </div>
 
       {over && moves.length > 1 && (
