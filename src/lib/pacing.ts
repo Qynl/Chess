@@ -35,11 +35,11 @@ const between = (low: number, high: number) => low + Math.random() * (high - low
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
 
 const HUMAN_BANDS: { upTo: number; low: number; high: number; label: string }[] = [
-  // A mixture, not a bell curve: people snap, think, then occasionally stall.
-  { upTo: 0.16, low: 420, high: 1100, label: 'quick reply' },
-  { upTo: 0.62, low: 1250, high: 3000, label: 'thinking' },
-  { upTo: 0.88, low: 3000, high: 5200, label: 'long think' },
-  { upTo: 1, low: 5200, high: 8600, label: 'deep think' },
+  // A mixture, not a bell curve: most replies are quick, a long think is rare.
+  { upTo: 0.18, low: 450, high: 1100, label: 'quick reply' },
+  { upTo: 0.66, low: 1000, high: 2200, label: 'thinking' },
+  { upTo: 0.92, low: 2200, high: 3600, label: 'long think' },
+  { upTo: 1, low: 3600, high: 5200, label: 'deep think' },
 ];
 
 /**
@@ -67,10 +67,10 @@ export function sampleThinkWindow(mood: ThinkMood, context: ThinkContext = {}): 
 
   const roll = Math.random();
   const band = HUMAN_BANDS.find((entry) => roll < entry.upTo) ?? HUMAN_BANDS[HUMAN_BANDS.length - 1];
-  const choiceFactor = 1 + clamp((legal - 12) * 0.012, 0, 0.28);
-  const clockFactor = 1 + clamp((context.ply ?? 0) / 220, 0, 0.22);
+  const choiceFactor = 1 + clamp((legal - 14) * 0.008, 0, 0.14);
+  const clockFactor = 1 + clamp((context.ply ?? 0) / 420, 0, 0.12);
   return {
-    ms: Math.round(clamp(between(band.low, band.high) * choiceFactor * clockFactor, 380, 10_000)),
+    ms: Math.round(clamp(between(band.low, band.high) * choiceFactor * clockFactor, 380, 5200)),
     label: band.label,
   };
 }
@@ -97,10 +97,10 @@ export function settleMs(remainingMs: number): number {
 
 /**
  * Copy for the setup panel. It must stay true to the sampling above:
- * quick 0.45–0.8 s plus a 140 ms floor, human 0.4–10 s, deep 3–7.7 s.
+ * quick 0.45–0.8 s plus a 140 ms floor, human 0.4–5.2 s, deep 3–7.7 s.
  */
 export function paceCopy(mood: ThinkMood): string {
   if (mood === 'quick') return 'Quick: replies in under a second, about as fast as the search allows.';
   if (mood === 'deep') return 'Deep: 3–8 s per move, with a search that looks past its trained baseline.';
-  return 'Human: under a second to about 10 s per move. Sometimes a quick reply, sometimes a long think.';
+  return 'Human: about 0.5–5 s per move. Most replies are quick; now and then it takes longer.';
 }
