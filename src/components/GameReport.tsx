@@ -53,7 +53,8 @@ function ScoreCard({
         <i style={{ width: `${accuracy ?? 0}%` }} />
       </div>
       <span className="accuracy-caption">
-        {reviews.length} moves · {usable.length ? `${top} top · ${errors} errors` : 'all book or forced'}
+        {reviews.length} {reviews.length === 1 ? 'move' : 'moves'} ·{' '}
+        {usable.length ? `${top} top · ${errors} errors` : 'all book or forced'}
       </span>
     </div>
   );
@@ -104,7 +105,7 @@ export function GameReport({
             {RESULT_TEXT[result] ?? 'Game over'} · {score}
           </h2>
           <p className="report-sub">
-            {reason || 'Finished'} · {plies} plies · local model, depth 2
+            {reason || 'Finished'} · {plies} plies · local model, depth 3
           </p>
         </div>
         <Button size="sm" onClick={onAnalyse} disabled={analysing || total < 2}>

@@ -55,6 +55,7 @@ export function outcomeValue(outcome: GameOutcome): number {
 }
 
 export function depthForGeneration(generation: number): number {
+  if (generation < 3) return 1;
   if (generation < 9) return 2;
   return 3;
 }

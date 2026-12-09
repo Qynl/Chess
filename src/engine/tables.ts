@@ -9,7 +9,7 @@
  * Values are centipawns. Rows are written from rank 8 down to rank 1 and file
  * a to h, then flipped to the board's a1-first order.
  */
-import { BISHOP, KING, KNIGHT, PAWN, QUEEN, ROOK } from './constants';
+import { BISHOP, KNIGHT, PAWN, QUEEN, ROOK } from './constants';
 
 function boardOrder(rows: number[][]): number[] {
   return rows.slice().reverse().flat();
@@ -90,5 +90,3 @@ export const KING_END = boardOrder([
   [-30, -30, 0, 0, 0, 0, -30, -30],
   [-50, -30, -30, -30, -30, -30, -30, -50],
 ]);
-
-export { KING };

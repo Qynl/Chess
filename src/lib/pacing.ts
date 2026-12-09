@@ -45,10 +45,6 @@ const asSeconds = (ms: number) => (ms / 1000).toFixed(1).replace('.0', '');
 let lastHumanMs = 0;
 
 /**
- * Total time for one unit turn. Each call is independent, so two moves in the
- * same game rarely take the same time.
- */
-/**
  * One smooth, log-shaped spread. There are no bands and no favourite beats:
  * short replies are common, any value up to the top is possible, and the odd
  * snap reply or second look breaks the rhythm further.

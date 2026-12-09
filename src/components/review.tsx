@@ -99,7 +99,7 @@ export function KeyMoments({
   onSelect?: (ply: number) => void;
 }) {
   if (!moments.length) {
-    return <p className="panel-note">No key moments in this pass. The review graded every move.</p>;
+    return <p className="panel-note">No key moments in this pass.</p>;
   }
   return (
     <ul className="key-moments">

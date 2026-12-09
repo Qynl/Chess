@@ -96,6 +96,7 @@ export function Play() {
   const teacherRef = useRef<Teacher | null>(null);
   const movesRef = useRef<string[]>([]);
   const gameCreatedAtRef = useRef<number | null>(null);
+  const autoReviewRef = useRef('');
 
   useEffect(() => {
     movesRef.current = moves;
@@ -155,6 +156,7 @@ export function Play() {
   const resetGame = useCallback(() => {
     requestRef.current += 1;
     analysisRef.current += 1;
+    autoReviewRef.current = '';
     savedRef.current = '';
     setStartFen(START_FEN);
     setMoves([]);
@@ -501,6 +503,7 @@ export function Play() {
 
   const undo = () => {
     requestRef.current += 1;
+    autoReviewRef.current = '';
     invalidateAnalysis();
     let remove = 1;
     if (opponent !== 'human' && opponent !== 'ai-vs-ai') {
@@ -605,8 +608,8 @@ export function Play() {
         const result = await engine().think({
           fen: replay.fen(),
           weights: activeProfile.weights,
-          depth: 2,
-          nodeLimit: 9000,
+          depth: 3,
+          nodeLimit: 24_000,
           exactRoot: true,
           maxCandidates: 40,
           wantSan: true,
@@ -657,7 +660,6 @@ export function Play() {
   };
 
   // A finished game gets its report without a click, like a post-game review.
-  const autoReviewRef = useRef('');
   const reviewKey = useMemo(
     () => (over && moves.length > 1 ? `${startFen}|${moves.join(' ')}|${resultCode}` : ''),
     [over, startFen, moves, resultCode],
@@ -701,6 +703,7 @@ export function Play() {
       const parsed = parsePgn(pgnText);
       if (!parsed.moves.length) throw new Error('No moves found in that PGN.');
       requestRef.current += 1;
+      autoReviewRef.current = '';
       // A new import ends any turn already in flight. The epoch is part of the
       // turn effect's deps, so it always re-runs, even at the same ply count.
       setTurnEpoch((value) => value + 1);
@@ -945,15 +948,17 @@ export function Play() {
                 <span className="game-over-reason">{resultReason}</span>
               </div>
               <div className="game-over-actions">
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    document.getElementById('game-report')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                    if (!analysis && !analysing) void runAnalysis();
-                  }}
-                >
-                  Game report
-                </Button>
+                {moves.length > 1 && (
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      document.getElementById('game-report')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      if (!analysis && !analysing) void runAnalysis();
+                    }}
+                  >
+                    Game report
+                  </Button>
+                )}
                 <Button size="sm" onClick={resetGame}>
                   Play again
                 </Button>
