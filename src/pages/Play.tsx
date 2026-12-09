@@ -3,9 +3,9 @@ import { useApp } from '../state/AppContext';
 import { Board } from '../components/Board';
 import { Piece } from '../components/Piece';
 import { Badge, Button, Empty, Field, Panel, Segmented } from '../components/ui';
-import { LineChart } from '../components/charts';
 import { EvalBar } from '../components/charts';
-import { AccuracyPanel, KeyMoments, MoveGrade, QualityLegend, QualityTag } from '../components/review';
+import { MoveGrade, QualityTag } from '../components/review';
+import { GameReport } from '../components/GameReport';
 import { BOARD_THEMES, CheckpointRecord, GameRecord } from '../lib/types';
 import { engine } from '../lib/engineClient';
 import { buildGame, checkSquareFor, sanList, START_FEN } from '../lib/chess';
@@ -25,9 +25,7 @@ import { db } from '../lib/db';
 import {
   classifyMove,
   isBookMove,
-  keyMoments,
   MoveReview,
-  QUALITY_COLOR,
   QUALITY_META,
   sacrificeCp,
 } from '../lib/review';
@@ -53,6 +51,8 @@ function mateInFromScore(score: number): number | null {
 const plyWord = (count: number) => (count === 1 ? 'ply' : 'plies');
 
 const PROMO_CHOICES = [5, 4, 3, 2];
+/** How many plies a post-game pass grades. Enough for a normal game. */
+const ANALYSIS_LIMIT = 120;
 
 export function Play() {
   const { activeProfile, checkpoints, settings, saveGame, notify } = useApp();
@@ -262,9 +262,11 @@ export function Play() {
 
         // Human pace is not a cosmetic delay: the unit gets a real,
         // time-limited search at a deeper root than its trained baseline.
+        // One extra ply over the old setting: the same model, but it now
+        // sees the reply to its threat before it commits.
         const searchDepth = Math.min(
           6,
-          opponentDepth + (thinkPace === 'human' ? 2 : thinkPace === 'deep' ? 3 : 0),
+          opponentDepth + (thinkPace === 'human' ? 3 : thinkPace === 'deep' ? 4 : 0),
         );
         // The search gets part of the window, never all of it. The rest is the
         // visible pause after the engine already knows its move.
@@ -589,7 +591,7 @@ export function Play() {
     const token = (analysisRef.current += 1);
     setAnalysing(true);
     setAnalysisProgress(0);
-    const limit = Math.min(moves.length, 44);
+    const limit = Math.min(moves.length, ANALYSIS_LIMIT);
     const replay = buildGame(startFen, []);
     const collected: { ply: number; evalCp: number }[] = [];
     const graded: MoveReview[] = [];
@@ -653,6 +655,21 @@ export function Play() {
       if (analysisRef.current === token) setAnalysing(false);
     }
   };
+
+  // A finished game gets its report without a click, like a post-game review.
+  const autoReviewRef = useRef('');
+  const reviewKey = useMemo(
+    () => (over && moves.length > 1 ? `${startFen}|${moves.join(' ')}|${resultCode}` : ''),
+    [over, startFen, moves, resultCode],
+  );
+  useEffect(() => {
+    if (!reviewKey || analysing || analysis) return;
+    if (autoReviewRef.current === reviewKey) return;
+    autoReviewRef.current = reviewKey;
+    void runAnalysis();
+    // Each finished game is graded once; the key guards the repeat.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviewKey, analysing, analysis]);
 
   const askTeacher = async () => {
     if (!settings.teacherEnabled) {
@@ -783,7 +800,6 @@ export function Play() {
   }, [thinking, choice, thinkingFen]);
 
   const reviewByPly = useMemo(() => new Map(reviews.map((review) => [review.ply, review])), [reviews]);
-  const reviewMoments = useMemo(() => keyMoments(reviews, 6), [reviews]);
   const whiteName =
     opponent === 'ai-vs-ai'
       ? 'BottleNeckMaster A'
@@ -928,9 +944,20 @@ export function Play() {
                 </strong>
                 <span className="game-over-reason">{resultReason}</span>
               </div>
-              <Button size="sm" onClick={resetGame}>
-                Play again
-              </Button>
+              <div className="game-over-actions">
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    document.getElementById('game-report')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    if (!analysis && !analysing) void runAnalysis();
+                  }}
+                >
+                  Game report
+                </Button>
+                <Button size="sm" onClick={resetGame}>
+                  Play again
+                </Button>
+              </div>
             </div>
           )}
 
@@ -1237,75 +1264,25 @@ export function Play() {
             ) : (
               <Empty title="The board is waiting">Choose an opponent and make a move.</Empty>
             )}
-          </Panel>
-
-          <Panel
-            title="Review"
-            meta={analysis ? `${analysis.length} positions` : 'depth 2'}
-            actions={
-              <Button
-                size="sm"
-                onClick={runAnalysis}
-                disabled={analysing || !moves.length || !over}
-                title={!over ? 'Finish the game to run the full review' : undefined}
-              >
-                {analysing ? `Analysing ${analysisProgress}` : 'Analyse game'}
-              </Button>
-            }
-          >
-            {evalPoints.length > 1 ? (
-              <>
-                <LineChart
-                  points={evalPoints}
-                  height={150}
-                  zeroLine
-                  formatValue={(value) => `${(value / 100).toFixed(1)}`}
-                  emptyLabel="Analyse the game to chart evaluations"
-                  color="var(--copper)"
-                  pointColor={
-                    analysis?.length
-                      ? (_point, index) => {
-                          const review = reviewByPly.get(index + 1);
-                          return review ? QUALITY_COLOR[review.quality] : undefined;
-                        }
-                      : undefined
-                  }
-                />
-                {reviews.length > 0 ? (
-                  <>
-                    <AccuracyPanel reviews={reviews} whiteName={whiteName} blackName={blackName} />
-                    <KeyMoments moments={reviewMoments} onSelect={(ply) => setViewPly(ply)} />
-                    <QualityLegend />
-                    <p className="panel-note">
-                      Local review: each grade compares the move with the engine’s best move in the same
-                      position. “Brilliant” requires a sound sacrifice; “Book” comes from the small opening
-                      book. No external engine is involved.
-                    </p>
-                    {!over && moves.length > 0 && (
-                      <p className="panel-note">The full pass opens when the game is over.</p>
-                    )}
-                    {moves.length > 44 && (
-                      <p className="panel-note">
-                        This pass covers the first 44 plies so the local worker stays responsive.
-                      </p>
-                    )}
-                  </>
-                ) : (
-                  <p className="panel-note">
-                    Run “Analyse game” to grade every move and see the accuracy score. The unit judges itself;
-                    no external engine is involved.
-                  </p>
-                )}
-              </>
-            ) : (
-              <Empty title="No review yet">
-                Run a shallow pass over the game with the current model. This is the unit judging itself,
-                not Stockfish.
-              </Empty>
-            )}
-          </Panel>
-        </aside>
+          </Panel>        </aside>
       </div>
+
+      {over && moves.length > 1 && (
+        <GameReport
+          result={resultCode}
+          reason={resultReason || 'Finished'}
+          plies={moves.length}
+          whiteName={whiteName}
+          blackName={blackName}
+          reviews={reviews}
+          points={evalPoints}
+          analysing={analysing}
+          progress={analysisProgress}
+          total={Math.min(moves.length, ANALYSIS_LIMIT)}
+          onAnalyse={() => void runAnalysis()}
+          onSelect={(ply) => setViewPly(ply)}
+        />
+      )}
 
       <p className="arena-footnote">
         {startFenToName(startFen)} · {theme.name} board · moves calculated by BottleNeckMaster running in a

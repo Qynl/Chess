@@ -22,6 +22,7 @@ import {
 } from './constants';
 import { Position } from './position';
 import { FEATURE_COUNT, FEATURES, TEMPO, Weights, weightsVector } from './model';
+import { KING_END, KING_MIDDLE, PIECE_SQUARE } from './tables';
 
 export interface FeatureContribution {
   key: string;
@@ -287,6 +288,43 @@ function sideFeatures(position: Position, color: Color): SideFeatures {
   };
 }
 
+/** How far into the endgame the position is, 0 = opening, 1 = bare board. */
+function endgameBlend(position: Position): number {
+  let majors = 0;
+  for (let square = 0; square < 128; square += 1) {
+    if (square & 0x88) continue;
+    const piece = position.board[square];
+    if (!piece) continue;
+    const type = pieceType(piece);
+    if (type === QUEEN) majors += 4;
+    else if (type === ROOK) majors += 2;
+    else if (type === BISHOP || type === KNIGHT) majors += 1;
+  }
+  return Math.max(0, Math.min(1, (14 - majors) / 10));
+}
+
+/** Fixed piece-placement score for one side, in centipawns. */
+export function placementFor(position: Position, color: Color): number {
+  const endgame = endgameBlend(position);
+  let total = 0;
+  for (let square = 0; square < 128; square += 1) {
+    if (square & 0x88) continue;
+    const piece = position.board[square];
+    if (!piece || pieceColor(piece) !== color) continue;
+    const type = pieceType(piece);
+    const file = square & 15;
+    const rank = square >> 4;
+    const index = color === 0 ? rank * 8 + file : (7 - rank) * 8 + file;
+    if (type === KING) {
+      total += KING_MIDDLE[index] * (1 - endgame) + KING_END[index] * endgame;
+    } else {
+      const table = PIECE_SQUARE[type];
+      if (table) total += table[index];
+    }
+  }
+  return Math.round(total);
+}
+
 /** White-minus-Black feature vector, already scaled per feature. */
 export function extractFeatures(position: Position): Float64Array {
   const white = sideFeatures(position, WHITE);
@@ -338,6 +376,9 @@ export function evaluateWhite(position: Position, weights: Weights): number {
   const vector = vectorFor(weights);
   let score = 0;
   for (let i = 0; i < FEATURE_COUNT; i += 1) score += vector[i] * features[i];
+  // Fixed instincts sit under the learned weights: centre, development,
+  // king cover and activity. They are explained as their own term.
+  score += placementFor(position, WHITE) - placementFor(position, 1 as Color);
   score += position.turn === WHITE ? TEMPO : -TEMPO;
   return Math.round(score);
 }
@@ -350,7 +391,8 @@ export function evaluate(position: Position, weights: Weights): number {
 
 export function explainPosition(position: Position, weights: Weights): FeatureContribution[] {
   const features = extractFeatures(position);
-  return FEATURES.map((spec, index) => {
+  const placement = placementFor(position, WHITE) - placementFor(position, 1 as Color);
+  const rows: FeatureContribution[] = FEATURES.map((spec, index) => {
     const weight = Number(weights[spec.key] ?? spec.seed);
     return {
       key: spec.key,
@@ -361,7 +403,17 @@ export function explainPosition(position: Position, weights: Weights): FeatureCo
       weight,
       contribution: features[index] * weight,
     };
-  }).sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution));
+  });
+  rows.push({
+    key: 'placement',
+    label: 'Piece placement',
+    group: 'Activity',
+    description: 'Where the pieces stand: centre, activity and king cover.',
+    raw: placement,
+    weight: 1,
+    contribution: placement,
+  });
+  return rows.sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution));
 }
 
 /** Material balance in pawns, from White's perspective (for the eval bar). */

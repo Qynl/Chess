@@ -34,6 +34,7 @@ const FEATURE_PHRASES: Record<string, string> = {
   early_queen: 'the opponent’s early queen',
   connected_rooks: 'connected rooks',
   central_control: 'central control',
+  placement: 'where the pieces stand',
 };
 
 const GROUP_PHRASES: Record<string, string> = {

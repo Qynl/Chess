@@ -55,16 +55,15 @@ export function outcomeValue(outcome: GameOutcome): number {
 }
 
 export function depthForGeneration(generation: number): number {
-  if (generation < 3) return 1;
   if (generation < 9) return 2;
   return 3;
 }
 
 export function noiseForGeneration(generation: number): number {
-  if (generation < 2) return 90;
-  if (generation < 5) return 55;
-  if (generation < 10) return 25;
-  if (generation < 18) return 8;
+  if (generation < 2) return 25;
+  if (generation < 5) return 18;
+  if (generation < 10) return 10;
+  if (generation < 18) return 4;
   return 0;
 }
 

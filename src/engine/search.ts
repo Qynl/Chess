@@ -144,25 +144,32 @@ export function search(position: Position, options: SearchOptions): SearchResult
     nodes += 1;
     if ((nodes & 1023) === 0) checkLimits();
 
-    const standPat = evaluate(rootPosition, weights);
-    if (standPat >= beta) return beta;
-    if (standPat > alpha) alpha = standPat;
-    if (ply > 8) return alpha;
+    // In check there is no standing pat: every evasion must be looked at, or
+    // the engine will happily walk into a mate it could have seen.
+    const inCheck = rootPosition.inCheck();
+    if (!inCheck) {
+      const standPat = evaluate(rootPosition, weights);
+      if (standPat >= beta) return beta;
+      if (standPat > alpha) alpha = standPat;
+    }
+    if (ply > 10) return inCheck ? evaluate(rootPosition, weights) : alpha;
 
     const moves = rootPosition.generateMoves();
     const ordered = orderMoves(
-      moves.filter((move) => (move.flags & (FLAG_CAPTURE | FLAG_PROMO)) !== 0),
+      inCheck ? moves : moves.filter((move) => (move.flags & (FLAG_CAPTURE | FLAG_PROMO)) !== 0),
       rootPosition,
       null,
       null,
     );
     const us = rootPosition.turn;
     const them = (us ^ 1) as 0 | 1;
+    let legal = 0;
 
     for (const move of ordered) {
       const undo = rootPosition.makeMove(move);
       try {
         if (rootPosition.isAttacked(rootPosition.kings[us], them)) continue;
+        legal += 1;
         const score = -quiescence(-beta, -alpha, ply + 1);
         if (score >= beta) return beta;
         if (score > alpha) alpha = score;
@@ -170,6 +177,7 @@ export function search(position: Position, options: SearchOptions): SearchResult
         rootPosition.unmakeMove(undo);
       }
     }
+    if (inCheck && legal === 0) return -(MATE_SCORE - ply);
     return alpha;
   };
 
@@ -192,21 +200,35 @@ export function search(position: Position, options: SearchOptions): SearchResult
 
     const us = rootPosition.turn;
     const them = (us ^ 1) as 0 | 1;
+    const inCheck = rootPosition.inCheck();
+    // Extend a check: the reply is the part a shallow search usually misses.
+    const extension = inCheck && ply < 10 ? 1 : 0;
     const moves = orderMoves(rootPosition.generateMoves(), rootPosition, ttMove, killers[ply]?.[0] ?? null);
     let legalCount = 0;
     let best = -INFINITY;
     let bestMoveHere: Move | null = null;
+    let moveIndex = 0;
 
     for (const move of moves) {
+      const quietMove = (move.flags & (FLAG_CAPTURE | FLAG_PROMO)) === 0;
+      // Late quiet moves are unlikely to beat the best line. Search them one
+      // ply shallower first, then look again if they surprise us.
+      const reduction = depth >= 3 && moveIndex >= 3 && quietMove && !inCheck ? 1 : 0;
+      moveIndex += 1;
       const undo = rootPosition.makeMove(move);
       let score: number;
       try {
         if (rootPosition.isAttacked(rootPosition.kings[us], them)) continue;
         legalCount += 1;
         historyCounts.set(rootPosition.hash, (historyCounts.get(rootPosition.hash) ?? 0) + 1);
-        const nextDepth = depth - 1;
+        const nextDepth = depth - 1 + extension;
         try {
-          score = -negamax(nextDepth, -beta, -alpha, ply + 1);
+          if (reduction) {
+            score = -negamax(nextDepth - reduction, -beta, -alpha, ply + 1);
+            if (score > alpha) score = -negamax(nextDepth, -beta, -alpha, ply + 1);
+          } else {
+            score = -negamax(nextDepth, -beta, -alpha, ply + 1);
+          }
         } finally {
           historyCounts.set(rootPosition.hash, (historyCounts.get(rootPosition.hash) ?? 1) - 1);
         }
@@ -237,7 +259,10 @@ export function search(position: Position, options: SearchOptions): SearchResult
     }
 
     const flag = best <= alphaOriginal ? TT_UPPER : best >= beta ? TT_LOWER : TT_EXACT;
-    tt.set(hash, { depth, score: best, flag, move: bestMoveHere, age: 0 });
+    const previous = tt.get(hash);
+    if (!previous || previous.depth <= depth) {
+      tt.set(hash, { depth, score: best, flag, move: bestMoveHere, age: 0 });
+    }
     return best;
   };
 

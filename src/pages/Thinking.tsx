@@ -27,7 +27,7 @@ export function Thinking() {
   const [history, setHistory] = useState<HistoryStep[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
   const [flipped, setFlipped] = useState(false);
-  const [depth, setDepth] = useState<'1' | '2' | '3'>('2');
+  const [depth, setDepth] = useState<'1' | '2' | '3' | '4'>('3');
   const [result, setResult] = useState<SearchResult | null>(null);
   const [previewFen, setPreviewFen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -128,7 +128,7 @@ export function Thinking() {
         fen,
         weights: activeProfile.weights,
         depth: Number(depth),
-        nodeLimit: Number(depth) === 1 ? 6000 : Number(depth) === 2 ? 28_000 : 80_000,
+        nodeLimit: Number(depth) === 1 ? 6000 : Number(depth) === 2 ? 28_000 : Number(depth) === 3 ? 90_000 : 220_000,
         exactRoot: true,
         maxCandidates: 14,
         wantSan: true,
@@ -155,7 +155,14 @@ export function Thinking() {
             fen,
             weights: activeProfile.weights,
             depth: Number(depth),
-            nodeLimit: Number(depth) === 1 ? 6000 : Number(depth) === 2 ? 28_000 : 80_000,
+            nodeLimit:
+              Number(depth) === 1
+                ? 6000
+                : Number(depth) === 2
+                  ? 28_000
+                  : Number(depth) === 3
+                    ? 90_000
+                    : 220_000,
             exactRoot: true,
             maxCandidates: 14,
             wantSan: true,
@@ -350,6 +357,7 @@ export function Thinking() {
               { value: '1', label: '1' },
               { value: '2', label: '2' },
               { value: '3', label: '3' },
+              { value: '4', label: '4' },
             ]}
             value={depth}
             onChange={setDepth}
@@ -616,9 +624,9 @@ export function Thinking() {
               </div>
             </div>
             <p className="panel-note">
-              The model is a single dot product over {FEATURES.length} features plus tempo. Every number here
-              is the exact contribution to the evaluation, not a saliency approximation. Positive is good for
-              White.
+              The model is a dot product over {FEATURES.length} learned features, plus a fixed piece-placement
+              term and tempo. Every number here is the exact contribution to the evaluation, not a saliency
+              approximation. Positive is good for White.
             </p>
           </Panel>
 
@@ -629,7 +637,7 @@ export function Thinking() {
                 <div>
                   <strong>Read the position</strong>
                   <p>
-                    {FEATURES.length} features plus a fixed tempo term become a static score of{' '}
+                    {FEATURES.length} features, a fixed placement term and tempo become a static score of{' '}
                     <b>{formatCp(scoreWhite)}</b>.{' '}
                     {quiet
                       ? `Right now only the ${tempoCp > 0 ? '+' : ''}${tempoCp} cp tempo bonus separates the sides.`
