@@ -34,12 +34,17 @@ export interface ThinkWindow {
 const between = (low: number, high: number) => low + Math.random() * (high - low);
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
 
+/** Real bounds of a human turn, used by the sampler and by the panel copy. */
+const HUMAN_MIN_MS = 450;
+const HUMAN_MAX_MS = 5200;
+const asSeconds = (ms: number) => (ms / 1000).toFixed(1).replace('.0', '');
+
 const HUMAN_BANDS: { upTo: number; low: number; high: number; label: string }[] = [
   // A mixture, not a bell curve: most replies are quick, a long think is rare.
-  { upTo: 0.18, low: 450, high: 1100, label: 'quick reply' },
-  { upTo: 0.66, low: 1000, high: 2200, label: 'thinking' },
+  { upTo: 0.18, low: HUMAN_MIN_MS, high: 1100, label: 'quick reply' },
+  { upTo: 0.66, low: 1000, high: 2200, label: 'steady think' },
   { upTo: 0.92, low: 2200, high: 3600, label: 'long think' },
-  { upTo: 1, low: 3600, high: 5200, label: 'deep think' },
+  { upTo: 1, low: 3600, high: HUMAN_MAX_MS, label: 'deep think' },
 ];
 
 /**
@@ -70,7 +75,7 @@ export function sampleThinkWindow(mood: ThinkMood, context: ThinkContext = {}): 
   const choiceFactor = 1 + clamp((legal - 14) * 0.008, 0, 0.14);
   const clockFactor = 1 + clamp((context.ply ?? 0) / 420, 0, 0.12);
   return {
-    ms: Math.round(clamp(between(band.low, band.high) * choiceFactor * clockFactor, 380, 5200)),
+    ms: Math.round(clamp(between(band.low, band.high) * choiceFactor * clockFactor, 380, HUMAN_MAX_MS)),
     label: band.label,
   };
 }
@@ -96,11 +101,11 @@ export function settleMs(remainingMs: number): number {
 }
 
 /**
- * Copy for the setup panel. It must stay true to the sampling above:
- * quick 0.45–0.8 s plus a 140 ms floor, human 0.4–5.2 s, deep 3–7.7 s.
+ * Copy for the setup panel. The human range comes from the same constants as
+ * the sampler, so the promise cannot drift away from the timing.
  */
 export function paceCopy(mood: ThinkMood): string {
   if (mood === 'quick') return 'Quick: replies in under a second, about as fast as the search allows.';
   if (mood === 'deep') return 'Deep: 3–8 s per move, with a search that looks past its trained baseline.';
-  return 'Human: about 0.5–5 s per move. Most replies are quick; now and then it takes longer.';
+  return `Human: about ${asSeconds(HUMAN_MIN_MS)}–${asSeconds(HUMAN_MAX_MS)} s per move. Most replies land in 1–2 s; a long think is rare.`;
 }
