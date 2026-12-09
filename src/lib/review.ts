@@ -91,6 +91,14 @@ const QUALITY_ORDER: MoveQuality[] = [
   'forced',
 ];
 
+/** Grades that count as errors for the report summary. */
+export const ERROR_QUALITIES: ReadonlySet<MoveQuality> = new Set([
+  'inaccuracy',
+  'mistake',
+  'miss',
+  'blunder',
+]);
+
 const MATERIAL_VALUE: Record<number, number> = {
   [PAWN]: 1,
   [KNIGHT]: 3,
@@ -259,6 +267,20 @@ export function accuracyFor(reviews: MoveReview[]): number {
   if (!usable.length) return 100;
   const average = usable.reduce((sum, review) => sum + review.loss, 0) / usable.length;
   return Math.max(0, Math.min(100, Math.round(100 * Math.exp(-2.6 * average))));
+}
+
+/**
+ * A rough playing-strength estimate from measured accuracy, in Elo points.
+ * The curve is fixed and stated in the report, so the number is reproducible
+ * from the moves and never invented per game.
+ */
+export function ratingFor(reviews: MoveReview[]): number | null {
+  const usable = reviews.filter((review) => review.quality !== 'book' && review.quality !== 'forced');
+  // One or two moves cannot place a player on a rating scale.
+  if (usable.length < 3) return null;
+  const accuracy = accuracyFor(usable);
+  const t = Math.max(0, Math.min(1, (accuracy - 40) / 60));
+  return Math.round((400 + 2200 * Math.pow(t, 1.4)) / 10) * 10;
 }
 
 export function reviewsForSide(reviews: MoveReview[], side: 0 | 1): MoveReview[] {

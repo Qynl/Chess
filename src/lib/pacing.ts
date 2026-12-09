@@ -35,10 +35,10 @@ const between = (low: number, high: number) => low + Math.random() * (high - low
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
 
 /** Real bounds of a human turn, used by the sampler and by the panel copy. */
-const HUMAN_MIN_MS = 420;
-const HUMAN_MAX_MS = 5200;
-/** Usual top of the spread. A rare second look can push past it. */
-const HUMAN_BASE_MAX_MS = 4400;
+const HUMAN_MIN_MS = 1000;
+const HUMAN_MAX_MS = 8800;
+/** Usual top of the spread. A second look can push past it. */
+const HUMAN_BASE_MAX_MS = 6500;
 const asSeconds = (ms: number) => (ms / 1000).toFixed(1).replace('.0', '');
 
 /** Last sampled human window, so two turns do not share the same beat. */
@@ -46,38 +46,40 @@ let lastHumanMs = 0;
 
 /**
  * One smooth, log-shaped spread. There are no bands and no favourite beats:
- * short replies are common, any value up to the top is possible, and the odd
- * snap reply or second look breaks the rhythm further.
+ * a reply can land at any point in the range, and short answers and second
+ * looks both occur. A fresh draw replaces a beat that matches the last turn.
  */
 function sampleHumanMs(legal: number, ply: number): ThinkWindow {
-  const u = Math.pow(Math.random(), 0.85);
-  let ms = HUMAN_MIN_MS * Math.pow(HUMAN_BASE_MAX_MS / HUMAN_MIN_MS, u);
-  let label = 'steady think';
+  let ms = HUMAN_MIN_MS;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const u = Math.pow(Math.random(), 0.9);
+    ms = HUMAN_MIN_MS * Math.pow(HUMAN_BASE_MAX_MS / HUMAN_MIN_MS, u);
+    if (Math.abs(ms - lastHumanMs) >= 250 || attempt === 4) break;
+  }
 
-  // Real habits: one reply before the expected beat, one after it.
+  // Real habits: sometimes a fast answer, sometimes a second look. These sit
+  // on top of the spread, so either can happen at any base beat.
+  let habitLabel: string | null = null;
   const habit = Math.random();
-  if (habit < 0.06) {
-    ms += between(600, 1500);
-    label = 'second look';
-  } else if (habit < 0.12) {
-    ms *= between(0.45, 0.75);
+  if (habit < 0.13) {
+    ms *= between(0.55, 0.8);
+    habitLabel = 'quick answer';
+  } else if (habit < 0.26) {
+    ms += between(500, 1600);
+    habitLabel = 'second look';
   }
 
   // More choices and a later position colour the beat a little.
   ms *= 1 + clamp((legal - 14) * 0.004, 0, 0.08);
-  ms *= 1 + clamp(ply / 600, 0, 0.08);
-
-  // Nudge away from the previous window. First breath, second beat.
-  for (let attempt = 0; attempt < 4 && Math.abs(ms - lastHumanMs) < 110; attempt += 1) {
-    ms *= between(1.06, 1.16);
-  }
-  ms = clamp(ms, 400, HUMAN_MAX_MS);
+  ms *= 1 + clamp(ply / 700, 0, 0.06);
+  ms = clamp(ms, HUMAN_MIN_MS, HUMAN_MAX_MS);
   lastHumanMs = ms;
 
-  if (label !== 'second look') {
-    if (ms < 900) label = 'quick reply';
-    else if (ms < 2400) label = 'steady think';
-    else if (ms < 3600) label = 'long think';
+  let label = habitLabel ?? 'steady think';
+  if (!habitLabel) {
+    if (ms < 1700) label = 'quick reply';
+    else if (ms < 3100) label = 'steady think';
+    else if (ms < 5000) label = 'long think';
     else label = 'deep think';
   }
   return { ms: Math.round(ms), label };
@@ -85,21 +87,22 @@ function sampleHumanMs(legal: number, ply: number): ThinkWindow {
 
 export function sampleThinkWindow(mood: ThinkMood, context: ThinkContext = {}): ThinkWindow {
   if (mood === 'quick') {
-    return { ms: Math.round(between(420, 820)), label: 'quick pace' };
+    return { ms: Math.round(between(520, 1100)), label: 'quick pace' };
   }
 
   const legal = context.legalMoves ?? 20;
   if (mood === 'deep') {
-    const extra = clamp((legal - 10) * 18, 0, 900);
-    return { ms: Math.round(between(3000, 6800) + extra), label: 'deep think' };
+    const extra = clamp((legal - 10) * 18, 0, 1200);
+    return { ms: Math.round(between(4000, 8800) + extra), label: 'deep think' };
   }
 
   // Human mood.
   if (context.forced || legal <= 1) {
-    return { ms: Math.round(between(500, 850)), label: 'forced move' };
+    // The floor matches the human range: a forced move is quick, not instant.
+    return { ms: Math.round(between(HUMAN_MIN_MS, 1700)), label: 'forced move' };
   }
   if (context.book) {
-    return { ms: Math.round(between(500, 1900)), label: 'book move' };
+    return { ms: Math.round(between(1200, 2900)), label: 'book move' };
   }
 
   return sampleHumanMs(legal, context.ply ?? 0);
@@ -107,7 +110,7 @@ export function sampleThinkWindow(mood: ThinkMood, context: ThinkContext = {}): 
 
 /** A random mover has no search, but it still must not snap the board. */
 export function randomMoverWindow(): ThinkWindow {
-  return { ms: Math.round(between(450, 1400)), label: 'random mover' };
+  return { ms: Math.round(between(800, 2200)), label: 'random mover' };
 }
 
 /**
@@ -115,14 +118,14 @@ export function randomMoverWindow(): ThinkWindow {
  * "settling" time after the engine already knows its move.
  */
 export function searchBudgetMs(windowMs: number, mood: ThinkMood): number {
-  if (mood === 'quick') return Math.round(clamp(windowMs * 0.7, 120, 420));
-  if (mood === 'deep') return Math.round(clamp(windowMs - 650, 900, 4800));
-  return Math.round(clamp(windowMs - 480, 280, 3600));
+  if (mood === 'quick') return Math.round(clamp(windowMs * 0.7, 150, 480));
+  if (mood === 'deep') return Math.round(clamp(windowMs - 800, 1200, 8000));
+  return Math.round(clamp(windowMs - 420, 700, 7000));
 }
 
 /** Keep a short visible hold even when the search overran its budget. */
 export function settleMs(remainingMs: number): number {
-  return remainingMs >= 140 ? remainingMs : 140;
+  return remainingMs >= 260 ? remainingMs : 260;
 }
 
 /**
@@ -130,7 +133,10 @@ export function settleMs(remainingMs: number): number {
  * the sampler, so the promise cannot drift away from the timing.
  */
 export function paceCopy(mood: ThinkMood): string {
-  if (mood === 'quick') return 'Quick: replies in under a second, about as fast as the search allows.';
-  if (mood === 'deep') return 'Deep: 3–8 s per move, with a search that looks past its trained baseline.';
-  return `Human: about ${asSeconds(HUMAN_MIN_MS)}–${asSeconds(HUMAN_MAX_MS)} s per move. Every move is different; a long think is rare.`;
+  if (mood === 'quick') return 'Quick: replies in about a second, as fast as the search allows.';
+  if (mood === 'deep')
+    return 'Deep: about 4–10 s per move, with a search that looks past its trained baseline.';
+  return `Human: about ${asSeconds(HUMAN_MIN_MS)}–${asSeconds(
+    HUMAN_MAX_MS,
+  )} s per move. Some replies are quick, some take a long look.`;
 }

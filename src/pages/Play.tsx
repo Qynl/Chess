@@ -11,6 +11,7 @@ import { engine } from '../lib/engineClient';
 import { buildGame, checkSquareFor, sanList, START_FEN } from '../lib/chess';
 import { randomMove } from '../engine/search';
 import { depthForGeneration, noiseForGeneration } from '../engine/training';
+import { openingNameFor } from '../engine/openings';
 import { SearchResult, chooseRootCandidate } from '../engine/search';
 import { moveToSan } from '../engine/position';
 import { parsePgn } from '../engine/position';
@@ -278,7 +279,7 @@ export function Play() {
           weights: opponentWeights,
           depth: searchDepth,
           noiseCp: 0,
-          nodeLimit: searchDepth <= 2 ? 24_000 : searchDepth === 3 ? 90_000 : 220_000,
+          nodeLimit: searchDepth <= 2 ? 24_000 : searchDepth === 3 ? 120_000 : 320_000,
           timeMs: searchTime,
           history,
           exactRoot: true,
@@ -422,7 +423,9 @@ export function Play() {
           next[input.ply - 1] = review.evalAfterWhite;
           return next;
         });
-        setLastMoveReview(review);
+        // Only the newest move can be the "last move". A grade that arrives
+        // after the reply must not relabel the board's current tag.
+        if (movesRef.current.length === input.ply) setLastMoveReview(review);
       } catch {
         // Live grading is best-effort; the manual game review still works.
       }
@@ -609,7 +612,7 @@ export function Play() {
           fen: replay.fen(),
           weights: activeProfile.weights,
           depth: 3,
-          nodeLimit: 24_000,
+          nodeLimit: 45_000,
           exactRoot: true,
           maxCandidates: 40,
           wantSan: true,
@@ -803,6 +806,10 @@ export function Play() {
   }, [thinking, choice, thinkingFen]);
 
   const reviewByPly = useMemo(() => new Map(reviews.map((review) => [review.ply, review])), [reviews]);
+  const openingName = useMemo(
+    () => (startFen === START_FEN ? openingNameFor(moves) : null),
+    [startFen, moves],
+  );
   const whiteName =
     opponent === 'ai-vs-ai'
       ? 'BottleNeckMaster A'
@@ -1294,13 +1301,20 @@ export function Play() {
           plies={moves.length}
           whiteName={whiteName}
           blackName={blackName}
+          opening={openingName}
+          sans={sanMoves.map((entry) => entry.san)}
           reviews={reviews}
           points={evalPoints}
           analysing={analysing}
           progress={analysisProgress}
           total={Math.min(moves.length, ANALYSIS_LIMIT)}
           onAnalyse={() => void runAnalysis()}
-          onSelect={(ply) => setViewPly(ply)}
+          onSelect={(ply) => {
+            setViewPly(ply);
+            // The report sits below the arena. Show the board the chosen move
+            // belongs to instead of changing an off-screen position.
+            document.querySelector('.board-with-eval')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }}
         />
       )}
 
