@@ -50,6 +50,8 @@ function mateInFromScore(score: number): number | null {
   return Math.sign(score) * Math.ceil((100_000 - Math.abs(score)) / 2);
 }
 
+const plyWord = (count: number) => (count === 1 ? 'ply' : 'plies');
+
 const PROMO_CHOICES = [5, 4, 3, 2];
 
 export function Play() {
@@ -71,6 +73,7 @@ export function Play() {
   const [thinkPace, setThinkPace] = useState<ThinkPace>('human');
   const [thinkSeconds, setThinkSeconds] = useState(0);
   const [thinkPlan, setThinkPlan] = useState<ThinkWindow | null>(null);
+  const [turnEpoch, setTurnEpoch] = useState(0);
   const [lastThink, setLastThink] = useState<ThinkWindow | null>(null);
   const [busy, setBusy] = useState(false);
   const [manualResult, setManualResult] = useState<'1-0' | '0-1' | '1/2-1/2' | null>(null);
@@ -348,7 +351,7 @@ export function Play() {
       setBusy(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [moves.length, live, over, opponent, humanColor, isAiTurn, checkpointId]);
+  }, [moves.length, live, over, opponent, humanColor, isAiTurn, checkpointId, turnEpoch]);
 
   useEffect(() => {
     if (!busy) {
@@ -681,6 +684,14 @@ export function Play() {
       const parsed = parsePgn(pgnText);
       if (!parsed.moves.length) throw new Error('No moves found in that PGN.');
       requestRef.current += 1;
+      // A new import ends any turn already in flight. The epoch is part of the
+      // turn effect's deps, so it always re-runs, even at the same ply count.
+      setTurnEpoch((value) => value + 1);
+      setBusy(false);
+      setThinking(null);
+      setThinkingFen('');
+      setChoice(null);
+      setEngineError(null);
       invalidateAnalysis();
       setStartFen(parsed.startFen);
       setMoves(parsed.moves);
@@ -697,7 +708,7 @@ export function Play() {
       setThinkPlan(null);
       setLastThink(null);
       gameCreatedAtRef.current = null;
-      notify(`Imported ${parsed.moves.length} plies.`);
+      notify(`Imported ${parsed.moves.length} ${plyWord(parsed.moves.length)}.`);
     } catch (error) {
       notify(error instanceof Error ? error.message : 'Could not read that PGN');
     }
@@ -998,7 +1009,7 @@ export function Play() {
                     ? 'Random mover: any legal move goes, but it still takes its time like a person.'
                     : thinkPace === 'instant'
                       ? `${paceCopy('quick')} It uses its trained ${opponentDepth}-ply search with ${opponentNoise} cp of move noise.`
-                      : `${paceCopy(thinkPace)} It looks beyond its ${opponentDepth}-ply baseline and adds ${opponentNoise} cp of move noise.`}
+                      : `${paceCopy(thinkPace)} It looks beyond its ${opponentDepth}-ply baseline and adds ${opponentNoise} cp of move noise.${busy && thinkPlan ? ` This move is a ${thinkPlan.label}.` : ''}`}
             </div>
           </Panel>
 
@@ -1187,7 +1198,7 @@ export function Play() {
 
           <Panel
             title="Move record"
-            meta={`${moves.length} plies`}
+            meta={`${moves.length} ${plyWord(moves.length)}`}
             actions={
               viewPly !== moves.length ? (
                 <Button size="sm" onClick={() => setViewPly(moves.length)}>

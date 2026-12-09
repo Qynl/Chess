@@ -95,9 +95,12 @@ export function settleMs(remainingMs: number): number {
   return remainingMs >= 140 ? remainingMs : 140;
 }
 
-/** Copy for the setup panel. Must match the real sampling ranges above. */
+/**
+ * Copy for the setup panel. It must stay true to the sampling above:
+ * quick 0.45–0.8 s plus a 140 ms floor, human 0.4–10 s, deep 3–7.7 s.
+ */
 export function paceCopy(mood: ThinkMood): string {
-  if (mood === 'quick') return 'Quick: replies in 0.5–0.8 s, about as fast as the search allows.';
+  if (mood === 'quick') return 'Quick: replies in under a second, about as fast as the search allows.';
   if (mood === 'deep') return 'Deep: 3–8 s per move, with a search that looks past its trained baseline.';
-  return 'Human: 0.5–10 s per move. Sometimes a quick reply, sometimes a long think.';
+  return 'Human: under a second to about 10 s per move. Sometimes a quick reply, sometimes a long think.';
 }
